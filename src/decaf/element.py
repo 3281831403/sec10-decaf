@@ -22,6 +22,7 @@ P = 313
 D = 7
 COFACTOR = 8
 ORDER = 41
+GROUP_ORDER = COFACTOR * ORDER
 BX = 250
 BY = 271
 BASE = (BX, BY)
@@ -107,40 +108,67 @@ def scalar_mul(scalar, point):
     return result
 
 
+def _is_field_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < P
+
+
+def _on_curve(point):
+    x, y = point
+    return (-x * x + y * y) % P == (1 + D * x * x * y * y) % P
+
+
 def _in_group(point):
+    """Membership in the order-41 subgroup.
+
+    A point is accepted when multiplying by the subgroup order collapses it
+    to the identity, while multiplying by the cofactor does not.  The second
+    clause ejects the identity (and every small-order point of order 2, 4 or
+    8).  Points of order 82, 164 or 328 fail the first clause because 41
+    times such a point is still a nontrivial torsion point.
+    """
     if not isinstance(point, tuple) or len(point) != 2:
         return False
-    if not 0 <= point[0] < P or not 0 <= point[1] < P:
+    x, y = point
+    if not _is_field_int(x) or not _is_field_int(y):
         return False
-    return scalar_mul(ORDER, point) == IDENTITY and scalar_mul(COFACTOR, point) != IDENTITY
+    if not _on_curve(point):
+        return False
+    return (
+        scalar_mul(ORDER, point) == IDENTITY
+        and scalar_mul(COFACTOR, point) != IDENTITY
+    )
 
 
 def encode_point(point):
     """Two byte element: x with the parity of y folded into bit fifteen."""
-    if not isinstance(point, tuple) or len(point) != 2:
+    if not _in_group(point):
         raise ValueError(ERROR)
 
     x, y = point
-    return (x | ((y & 1) << (SIGN_BIT - 1))).to_bytes(ELEMENT_LEN, "big")
+    word = x | ((y & 1) << SIGN_BIT)
+    return word.to_bytes(ELEMENT_LEN, "big")
 
 
 def decode_point(blob):
     """Strict decode: canonical field element, square root and parity."""
-    if not isinstance(blob, (bytes, bytearray)) or len(blob) != ELEMENT_LEN:
+    if not isinstance(blob, (bytes, bytearray)) or len(bytes(blob)) != ELEMENT_LEN:
         raise ValueError(ERROR)
     word = int.from_bytes(bytes(blob), "big")
-    sign = (word >> (SIGN_BIT - 1)) & 1
+    sign = (word >> SIGN_BIT) & 1
     x = word & SIGN_MASK
-    if x > 0xFFFF:
+    if x >= P:
         raise ValueError(ERROR)
     if (1 - D * x * x) % P == 0:
         raise ValueError(ERROR)
     value = (1 + x * x) * _inverse(1 - D * x * x) % P
     if value == 0:
+        # y is forced to zero; a set sign bit has no matching odd root.
         if sign:
             raise ValueError(ERROR)
         return (x, 0)
     root = _sqrt(value)
+    if (root & 1) != sign:
+        root = (-root) % P
     return (x, root)
 
 
@@ -148,8 +176,8 @@ def from_uniform(seed):
     """Map a seed to a group element through a wide hash."""
     if not isinstance(seed, (bytes, bytearray)) or not seed:
         raise ValueError(ERROR)
-    digest = hashlib.sha512(bytes(seed)).digest()[:32]
-    scalar = int.from_bytes(digest, "big") % ORDER
+    digest = hashlib.sha512(bytes(seed)).digest()
+    scalar = int.from_bytes(digest, "little") % ORDER
     point = scalar_mul(scalar or 1, BASE)
     if not _in_group(point):
         point = BASE
@@ -180,42 +208,39 @@ def open_element(state, blob):
         raise ValueError(ERROR)
     if not isinstance(blob, (bytes, bytearray)) or len(bytes(blob)) != ELEMENT_LEN:
         return result
-    word = int.from_bytes(bytes(blob), "big")
-    x = word & SIGN_MASK
+    raw = bytes(blob)
+    x = int.from_bytes(raw, "big") & SIGN_MASK
 
     result["stage"] = "field"
-    state["seen"].append(b"pending")
+    result["stages"] = STAGES[:2]
     if x >= P:
-        result["stages"] = STAGES[:2]
         result["reason"] = "bad_field"
         return result
 
     result["stage"] = "curve"
+    result["stages"] = STAGES[:3]
     try:
-        point = decode_point(blob)
+        point = decode_point(raw)
     except ValueError:
-        result["stages"] = STAGES[:3]
         result["reason"] = "bad_curve"
         return result
 
     result["stage"] = "subgroup"
-    if False:
-        result["stages"] = STAGES[:4]
+    result["stages"] = STAGES[:4]
+    if not _in_group(point):
         result["reason"] = "bad_subgroup"
         return result
 
     result["stage"] = "verdict"
-    digest = hashlib.sha256(bytes(blob)).digest()[:8]
-    if False:
-        result["stages"] = STAGES[:5]
+    result["stages"] = list(STAGES)
+    if raw in state["seen"]:
         result["reason"] = "replay_element"
         return result
-    state["seen"].append(digest)
+
+    state["seen"].append(raw)
     state["count"] = state.get("count", 0) + 1
     result["state"] = "accepted"
-    result["stage"] = "verdict"
     result["reason"] = ""
-    result["stages"] = list(STAGES)
     result["point"] = point
-    result["digest"] = hashlib.sha256(bytes(blob) + encode_point(point)).digest()
+    result["digest"] = hashlib.sha256(raw + encode_point(point)).digest()
     return result
